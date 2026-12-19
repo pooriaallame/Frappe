@@ -1,0 +1,76 @@
+name: Build pinned Frappe CRM 16.10.0 (candidate)
+
+on:
+  push:
+    branches:
+      - upgrade/crm-16.10.0-frappe-16.67.1
+    paths:
+      - .github/workflows/build-frappe-crm-16.10.0.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: frappe-crm-16.10.0-frappe-16.67.1-candidate
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/pooriaallame/frappe-crm-isolated:16.10.0-frappe16.67.1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout pinned official Frappe Docker recipe
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch 'v5.0.0+f16' https://github.com/frappe/frappe_docker.git frappe_docker
+          test "$(git -C frappe_docker rev-parse HEAD)" = 'e2432ea51c43dfcff39a080cbbdd2465f39443c5'
+          git ls-remote https://github.com/frappe/frappe.git 'refs/tags/v16.67.1*' | grep -q ecba56a120e6b251d74146d4f7727887222973db
+          git ls-remote https://github.com/frappe/crm.git 'refs/tags/v16.10.0*' | grep -q 3f710ff8f656032a52e9ba7a582d760d78df0d2a
+          cat > frappe_docker/apps.json <<'EOF'
+          [
+            { "url": "https://github.com/frappe/crm", "branch": "v16.10.0" }
+          ]
+          EOF
+          df -h /
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build candidate using the pinned security-updated custom recipe
+        run: |
+          set -euxo pipefail
+          docker buildx build \
+            --platform linux/amd64 \
+            --build-arg FRAPPE_PATH=https://github.com/frappe/frappe \
+            --build-arg FRAPPE_BRANCH=v16.67.1 \
+            --build-arg CACHE_BUST="$GITHUB_SHA" \
+            --secret id=apps_json,src=frappe_docker/apps.json \
+            --label org.opencontainers.image.source=https://github.com/pooriaallame/Frappe \
+            --label org.opencontainers.image.version=16.10.0-frappe16.67.1 \
+            --tag "$IMAGE" \
+            --file frappe_docker/images/custom/Containerfile \
+            --push frappe_docker
+      - name: Verify published candidate versions without network
+        run: |
+          set -euxo pipefail
+          docker buildx prune -af
+          docker pull "$IMAGE"
+          docker run --rm --network none --entrypoint /bin/bash "$IMAGE" -lc '
+            set -e
+            cd /home/frappe/frappe-bench
+            bench version
+            bench version | grep -E "^frappe[[:space:]]+16\.67\.1([[:space:]]|$)"
+            bench version | grep -E "^crm[[:space:]]+16\.10\.0([[:space:]]|$)"
+            test -d apps/crm
+            test -f /usr/local/lib/check-backend.js
+          '
+          docker image inspect "$IMAGE" --format '{{json .RepoDigests}}'
